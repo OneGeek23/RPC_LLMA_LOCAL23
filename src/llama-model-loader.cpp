@@ -1729,7 +1729,6 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
 
     return data;
 }
-
 bool llama_model_loader::load_all_data(
         struct ggml_context * ctx,
         std::vector<ggml_backend_buffer_t> & bufs,
@@ -1745,102 +1744,48 @@ bool llama_model_loader::load_all_data(
     GGML_ASSERT(size_data != 0 && "call init_mappings() first");
 
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
-
-    // 4 staging buffers for async uploads, each sized 1MB seems to be a good default for single NVMe drives.
-    // NVMe raid configurations might require more / larger buffers.
     constexpr size_t n_buffers = 4;
 
     size_t alignment = 1;
     for (const auto & file : files) {
         alignment = std::max(file->read_alignment(), alignment);
     }
-
-    // Buffer size: balance between memory usage and I/O efficiency
     const size_t buffer_size = alignment != 1 ? LLAMA_DIRECT_IO_BUFFER_SIZE + 2 * alignment : 1 * 1024 * 1024;
 
     std::vector<ggml_backend_buffer_t> host_buffers;
     std::vector<ggml_backend_event_t> events;
     std::vector<void *> host_ptrs;
-    size_t buffer_idx = 0; // buffer to use for async loads
-    ggml_backend_t upload_backend = [&](const char * func) -> ggml_backend_t {
-        if (use_mmap || check_tensors) {
-            return nullptr;
-        }
-        // When not using mmaped io use async uploads from pinned memory to GPU memory.
-        // First determine if the backend supports the necessary features for async uploads.
-        auto * buf = bufs.empty() ? nullptr : bufs[0];
-        if (!buf) {
-            LLAMA_LOG_DEBUG("%s: no buffer found for async uploads\n", func);
-            return nullptr;
-        }
+    size_t buffer_idx = 0;
 
+    ggml_backend_t upload_backend = [&](const char * func) -> ggml_backend_t {
+        if (use_mmap || check_tensors) { return nullptr; }
+        auto * buf = bufs.empty() ? nullptr : bufs[0];
+        if (!buf) { return nullptr; }
         auto * buft = ggml_backend_buffer_get_type(buf);
         auto * dev = ggml_backend_buft_get_device(buft);
-        if (!dev) {
-            LLAMA_LOG_DEBUG("%s: no device found for buffer type %s for async uploads\n", func,
-                ggml_backend_buft_name(buft));
-            return nullptr;
-        }
-
-        if (buft != ggml_backend_dev_buffer_type(dev)) {
-            LLAMA_LOG_DEBUG("%s: buffer type %s is not the default buffer type for device %s for async uploads\n", func,
-                ggml_backend_buft_name(buft), ggml_backend_dev_name(dev));
-            return nullptr;
-        }
-
+        if (!dev) { return nullptr; }
+        if (buft != ggml_backend_dev_buffer_type(dev)) { return nullptr; }
         ggml_backend_dev_props props;
         ggml_backend_dev_get_props(dev, &props);
-        if (!props.caps.async || !props.caps.host_buffer || !props.caps.events) {
-            LLAMA_LOG_DEBUG("%s: device %s does not support async, host buffers or events\n", func,
-                ggml_backend_dev_name(dev));
-            return nullptr;
-        }
-
+        if (!props.caps.async || !props.caps.host_buffer || !props.caps.events) { return nullptr; }
         auto * host_buft = ggml_backend_dev_host_buffer_type(dev);
-        if (!host_buft) {
-            LLAMA_LOG_DEBUG("%s: no host buffer type found for device %s\n", func,
-                ggml_backend_dev_name(dev));
-            return nullptr;
-        }
-
-        // If the backend is supported, create pinned memory buffers and events for synchronisation.
+        if (!host_buft) { return nullptr; }
         for (size_t idx = 0; idx < n_buffers; ++idx) {
-            auto * buf = ggml_backend_buft_alloc_buffer(host_buft, buffer_size);
-
-            if (!buf) {
-                LLAMA_LOG_DEBUG("%s: failed to allocate host buffer for async uploads for device %s\n", func,
-                    ggml_backend_dev_name(dev));
-                return nullptr;
-            }
-
-            host_buffers.emplace_back(buf);
-            host_ptrs.emplace_back(ggml_backend_buffer_get_base(buf));
-
+            auto * hbuf = ggml_backend_buft_alloc_buffer(host_buft, buffer_size);
+            if (!hbuf) { return nullptr; }
+            host_buffers.emplace_back(hbuf);
+            host_ptrs.emplace_back(ggml_backend_buffer_get_base(hbuf));
             auto * event = ggml_backend_event_new(dev);
-            if (!event) {
-                LLAMA_LOG_DEBUG("%s: failed to create event for async uploads for device %s\n", func,
-                    ggml_backend_dev_name(dev));
-                return nullptr;
-            }
-
+            if (!event) { return nullptr; }
             events.emplace_back(event);
         }
-
         ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
-        if (!backend) {
-            LLAMA_LOG_DEBUG("%s: failed to initialize backend for device %s for async uploads\n", func,
-                ggml_backend_dev_name(dev));
-            return nullptr;
-        }
-
+        if (!backend) { return nullptr; }
         return backend;
     }(__func__);
 
     if (upload_backend) {
-        LLAMA_LOG_DEBUG("%s: using async uploads for device %s, buffer type %s, backend %s\n", __func__,
-            ggml_backend_dev_name(ggml_backend_get_device(upload_backend)),
-            ggml_backend_buft_name(ggml_backend_buffer_get_type(bufs[0])),
-            ggml_backend_name(upload_backend));
+        LLAMA_LOG_INFO("%s: using async uploads\n", __func__);
     }
 
     std::vector<ggml_tensor *> tensors;
@@ -1848,26 +1793,24 @@ bool llama_model_loader::load_all_data(
         tensors.push_back(cur);
     }
 
-    // without mmap, tensors in non-host buffers are staged through a temporary buffer sized like the tensor
-    // load them biggest-first so the largest staging buffer is allocated while the fewest weights are resident
     if (!use_mmap) {
         std::stable_sort(tensors.begin(), tensors.end(), [](const ggml_tensor * a, const ggml_tensor * b) {
             const bool staged_a = a->buffer && !ggml_backend_buffer_is_host(a->buffer);
             const bool staged_b = b->buffer && !ggml_backend_buffer_is_host(b->buffer);
-            if (staged_a != staged_b) {
-                return staged_a;
-            }
+            if (staged_a != staged_b) { return staged_a; }
             return staged_a && ggml_nbytes(a) > ggml_nbytes(b);
         });
     }
 
-    // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
-    // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
+    LLAMA_LOG_INFO("=== НАЧАЛО ЗАГРУЗКИ ТЕНЗОРОВ (всего %zu) ===\n", tensors.size());
+
     ggml_backend_buffer_ptr read_buf;
+    size_t tensor_index = 0;
     for (struct ggml_tensor * cur : tensors) {
+        tensor_index++;
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
-            // this can happen with split experts models
+            LLAMA_LOG_WARN("[%zu/%zu] %s: нет weight, пропускаем\n", tensor_index, tensors.size(), ggml_get_name(cur));
             continue;
         }
 
@@ -1879,13 +1822,33 @@ bool llama_model_loader::load_all_data(
 
         size_t n_size = ggml_nbytes(cur);
 
+        // --- ZERO-TRANSFER: пропускаем чтение весов для RPC-устройств ---
+        const char * buft_name = "(none)";
+        bool is_rpc = false;
+        if (cur->buffer != nullptr) {
+            buft_name = ggml_backend_buft_name(ggml_backend_buffer_get_type(cur->buffer));
+            is_rpc = (strstr(buft_name, "RPC") != nullptr);
+        }
+
+        if (is_rpc) {
+            LLAMA_LOG_INFO("[%zu/%zu] %s (%zu байт) -> RPC [%s], ПРОПУСКАЕМ диск\n",
+                tensor_index, tensors.size(), ggml_get_name(cur), n_size, buft_name);
+            // RPC слой (ggml-rpc.cpp) увидит это как weight и отправит size=0,
+            // а Android прочитает тензор со своего диска
+            static uint8_t dummy = 0;
+            ggml_backend_tensor_set(cur, &dummy, 0, 1);
+            size_done += n_size;
+            continue;
+        }
+        // --- КОНЕЦ ZERO-TRANSFER ---
+
         const bool from_mapping = use_mmap || lazy.has(cur);
 
         if (from_mapping) {
+            LLAMA_LOG_INFO("[%zu/%zu] %s (%zu байт) -> mmap\n", tensor_index, tensors.size(), ggml_get_name(cur), n_size);
             const auto & mapping = mappings.at(weight->idx);
             uint8_t * data = (uint8_t *) mapping->addr() + weight->offs;
 
-            // the tensors of a file can be spread across several buffers - find the one containing this tensor's data
             ggml_backend_buffer_t buf_mmap = nullptr;
             for (const auto & buf : bufs) {
                 const uint8_t * base = (const uint8_t *) ggml_backend_buffer_get_base(buf);
@@ -1901,16 +1864,13 @@ bool llama_model_loader::load_all_data(
                 }));
             }
 
-            GGML_ASSERT(buf_mmap || cur->data); // either we have a buffer to allocate the tensor in, or it is already allocated
+            GGML_ASSERT(buf_mmap || cur->data);
             if (buf_mmap && cur->data == nullptr) {
                 ggml_backend_tensor_alloc(buf_mmap, cur, data);
-
-                // locking a lazy tensor would fault all of it in, which is what lazy avoids
                 if (lmlocks && !lazy.has(cur)) {
                     const auto & lmlock = lmlocks->at(weight->idx);
                     lmlock->grow_to(weight->offs + n_size);
                 }
-
                 auto & mmap_used = mmaps_used[weight->idx];
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
@@ -1918,6 +1878,7 @@ bool llama_model_loader::load_all_data(
                 ggml_backend_tensor_set(cur, data, 0, n_size);
             }
         } else {
+            LLAMA_LOG_INFO("[%zu/%zu] %s (%zu байт) -> file->read\n", tensor_index, tensors.size(), ggml_get_name(cur), n_size);
             const auto & file = files.at(weight->idx);
 
             if (ggml_backend_buffer_is_host(cur->buffer)) {
@@ -1928,87 +1889,60 @@ bool llama_model_loader::load_all_data(
                         return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
                     }));
                 }
+            } else if (upload_backend) {
+                size_t offset = weight->offs;
+                size_t align = file->read_alignment();
+                size_t aligned_offset = offset & ~(align - 1);
+                size_t offset_from_alignment = offset - aligned_offset;
+                file->seek(aligned_offset, SEEK_SET);
+                size_t read_start = aligned_offset;
+                size_t read_end = (offset + n_size + align - 1) & ~(align - 1);
+                size_t bytes_read = 0;
+                size_t data_read = 0;
+                while (bytes_read < read_end - read_start) {
+                    size_t read_size = std::min<size_t>(buffer_size, read_end - read_start - bytes_read);
+                    uintptr_t ptr_dest_aligned = (reinterpret_cast<uintptr_t>(host_ptrs[buffer_idx]) + align - 1) & ~(align - 1);
+                    ggml_backend_event_synchronize(events[buffer_idx]);
+                    file->read_raw_unsafe(reinterpret_cast<void *>(ptr_dest_aligned), read_size);
+                    uintptr_t ptr_data = ptr_dest_aligned;
+                    size_t data_to_copy = read_size;
+                    if (bytes_read == 0) {
+                        ptr_data += offset_from_alignment;
+                        data_to_copy -= offset_from_alignment;
+                    }
+                    if (aligned_offset + bytes_read + read_size > offset + n_size) {
+                        data_to_copy -= (read_end - (offset + n_size));
+                    }
+                    ggml_backend_tensor_set_async(upload_backend, cur, reinterpret_cast<void *>(ptr_data), data_read, data_to_copy);
+                    ggml_backend_event_record(events[buffer_idx], upload_backend);
+                    data_read += data_to_copy;
+                    bytes_read += read_size;
+                    ++buffer_idx;
+                    buffer_idx %= n_buffers;
+                }
             } else {
-                // If upload_backend is valid load the tensor in chunks to pinned memory and upload the buffers asynchronously to the GPU.
-                if (upload_backend) {
-                    size_t offset = weight->offs;
-                    alignment = file->read_alignment();
-                    size_t aligned_offset = offset & ~(alignment - 1);
-                    size_t offset_from_alignment = offset - aligned_offset;
-                    file->seek(aligned_offset, SEEK_SET);
-
-                    // Calculate aligned read boundaries
-                    size_t read_start = aligned_offset;
-                    size_t read_end = (offset + n_size + alignment - 1) & ~(alignment - 1);
-
-                    size_t bytes_read = 0;
-                    size_t data_read = 0;  // Actual tensor data copied (excluding padding)
-
-                    while (bytes_read < read_end - read_start) {
-                        size_t read_size = std::min<size_t>(buffer_size, read_end - read_start - bytes_read);
-
-                        // Align the destination pointer within the pinned buffer
-                        uintptr_t ptr_dest_aligned = (reinterpret_cast<uintptr_t>(host_ptrs[buffer_idx]) + alignment - 1) & ~(alignment - 1);
-
-                        // Wait for previous upload to complete before reusing buffer
-                        ggml_backend_event_synchronize(events[buffer_idx]);
-
-                        // Read aligned chunk from file
-                        file->read_raw_unsafe(reinterpret_cast<void *>(ptr_dest_aligned), read_size);
-
-                        // Calculate actual data portion (excluding alignment padding)
-                        uintptr_t ptr_data = ptr_dest_aligned;
-                        size_t data_to_copy = read_size;
-
-                        // Skip alignment padding at start of first chunk
-                        if (bytes_read == 0) {
-                            ptr_data += offset_from_alignment;
-                            data_to_copy -= offset_from_alignment;
-                        }
-
-                        // Trim alignment padding at end of last chunk
-                        if (aligned_offset + bytes_read + read_size > offset + n_size) {
-                            data_to_copy -= (read_end - (offset + n_size));
-                        }
-
-                        // Async upload actual data to GPU
-                        ggml_backend_tensor_set_async(upload_backend, cur,
-                                                      reinterpret_cast<void *>(ptr_data), data_read, data_to_copy);
-                        ggml_backend_event_record(events[buffer_idx], upload_backend);
-
-                        data_read += data_to_copy;
-                        bytes_read += read_size;
-
-                        ++buffer_idx;
-                        buffer_idx %= n_buffers;
+                const size_t align = file->read_alignment();
+                const size_t aligned_offset = weight->offs & ~(align - 1);
+                const size_t pad = weight->offs - aligned_offset;
+                const size_t read_size = (pad + n_size + align - 1) & ~(align - 1);
+                const size_t buf_size = read_size + align - 1;
+                const size_t read_buf_size = read_buf ? ggml_backend_buffer_get_size(read_buf.get()) : 0;
+                if (!read_buf || read_buf_size < buf_size || read_buf_size > 2*buf_size) {
+                    read_buf.reset();
+                    read_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buf_size));
+                    if (!read_buf) {
+                        LLAMA_LOG_ERROR("%s: НЕ УДАЛОСЬ выделить %zu байт (тензор %s)\n", __func__, buf_size, ggml_get_name(cur));
+                        throw std::runtime_error(format("failed to allocate a %zu-byte staging buffer", buf_size));
                     }
-                } else {
-                    // with direct IO read the aligned range around the tensor and use the data inside it, so no bounce buffer is needed
-                    const size_t align          = file->read_alignment();
-                    const size_t aligned_offset = weight->offs & ~(align - 1);
-                    const size_t pad            = weight->offs - aligned_offset;
-                    const size_t read_size      = (pad + n_size + align - 1) & ~(align - 1);
-                    const size_t buf_size       = read_size + align - 1;
-
-                    // tensors come biggest-first: shrink the buffer when it gets too large, so peak memory stays close to one tensor
-                    const size_t read_buf_size = read_buf ? ggml_backend_buffer_get_size(read_buf.get()) : 0;
-                    if (!read_buf || read_buf_size < buf_size || read_buf_size > 2*buf_size) {
-                        // free the old buffer first, so only one is alive
-                        read_buf.reset();
-                        read_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buf_size));
-                        if (!read_buf) {
-                            throw std::runtime_error(format("failed to allocate a %zu-byte staging buffer", buf_size));
-                        }
-                    }
-                    uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) ggml_backend_buffer_get_base(read_buf.get()), align);
-                    file->seek(aligned_offset, SEEK_SET);
-                    file->read_raw_unsafe(read_dst, read_size);
-
-                    const uint8_t * data = read_dst + pad;
-                    ggml_backend_tensor_set(cur, data, 0, n_size);
-                    if (check_tensors && !ggml_validate_row_data(cur->type, data, n_size)) {
-                        throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
-                    }
+                }
+                uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) ggml_backend_buffer_get_base(read_buf.get()), align);
+                file->seek(aligned_offset, SEEK_SET);
+                file->read_raw_unsafe(read_dst, read_size);
+                const uint8_t * data = read_dst + pad;
+                ggml_backend_tensor_set(cur, data, 0, n_size);
+                if (check_tensors && !ggml_validate_row_data(cur->type, data, n_size)) {
+                    LLAMA_LOG_ERROR("%s: невалидные данные в тензоре %s\n", __func__, ggml_get_name(cur));
+                    throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
                 }
             }
         }
@@ -2016,17 +1950,17 @@ bool llama_model_loader::load_all_data(
         size_done += n_size;
     }
 
-    // free temporary resources used for async uploads
+    LLAMA_LOG_INFO("=== ЗАГРУЗКА ТЕНЗОРОВ ЗАВЕРШЕНА ===\n");
+
     for (auto * event : events) {
         ggml_backend_event_synchronize(event);
         ggml_backend_event_free(event);
     }
-    for (auto * buf : host_buffers) {
-        ggml_backend_buffer_free(buf);
+    for (auto * hbuf : host_buffers) {
+        ggml_backend_buffer_free(hbuf);
     }
     ggml_backend_free(upload_backend);
 
-    // check validation results
     bool validation_failed = false;
     for (auto & future : validation_result) {
         auto result = future.get();
@@ -2039,9 +1973,7 @@ bool llama_model_loader::load_all_data(
         throw std::runtime_error("found tensors with invalid data");
     }
 
-    // check if this is the last call and do final cleanup
     if (size_done >= size_data) {
-        // unmap offloaded tensors and metadata
         if (use_mmap) {
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {
                 const auto & mmap_used = mmaps_used.at(idx);
@@ -2053,14 +1985,13 @@ bool llama_model_loader::load_all_data(
             }
         }
         if (progress_callback) {
-            // Even though the model is done loading, we still honor
-            // cancellation since we need to free allocations.
             return progress_callback(1.0f, progress_callback_user_data);
         }
     }
 
     return true;
 }
+
 
 std::string llama_model_loader::ftype_name() const {
     return llama_ftype_name(ftype);

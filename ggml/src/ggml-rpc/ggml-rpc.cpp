@@ -4,6 +4,7 @@
 #include "ggml-cpp.h"
 #include "transport.h"
 #include "log.h"
+#include "gguf.h"
 
 #include <array>
 #include <chrono>
@@ -27,6 +28,38 @@
 #include <atomic>
 
 namespace fs = std::filesystem;
+
+namespace {
+    std::unordered_map<std::string, size_t> local_tensor_offsets;
+    std::string local_model_path = "C:\\models\\model.gguf"; // <--- УКАЖИТЕ ПУТЬ НА НОУТБУКЕ
+
+    bool read_tensor_from_local_file(const std::string& tensor_name, size_t offset, size_t size, uint8_t* out_buffer) {
+        auto it = local_tensor_offsets.find(tensor_name);
+        if (it == local_tensor_offsets.end()) return false;
+        FILE* f = fopen(local_model_path.c_str(), "rb");
+        if (!f) return false;
+        fseek(f, it->second + offset, SEEK_SET);
+        size_t read_bytes = fread(out_buffer, 1, size, f);
+        fclose(f);
+        return read_bytes == size;
+    }
+}
+
+extern "C" void rpc_server_set_local_gguf(const char* path) {
+    local_model_path = std::string(path);
+    struct gguf_init_params params = { /*.no_alloc =*/ true, /*.ctx =*/ NULL };
+    struct gguf_context * ctx = gguf_init_from_file(path, params);
+    if (!ctx) return;
+    int n_tensors = gguf_get_n_tensors(ctx);
+    size_t data_offset = gguf_get_data_offset(ctx);
+    for (int i = 0; i < n_tensors; ++i) {
+        const char * name = gguf_get_tensor_name(ctx, i);
+        size_t offset = gguf_get_tensor_offset(ctx, i);
+        local_tensor_offsets[name] = data_offset + offset;
+    }
+    gguf_free(ctx);
+    LOG_INFO("[Zero-Transfer] Успешно загружена карта %d тензоров из %s\n", n_tensors, path);
+}
 
 // macro for nicer error messages on server crash
 #define RPC_STATUS_ASSERT(x) if (!(x)) GGML_ABORT("Remote RPC server crashed or returned malformed response")
@@ -1027,11 +1060,28 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
     if (rpc_set_tensor_from_cache(*ctx->dispatcher, tensor, wire, data, offset, size, cache_flag)) {
         return;
     }
+
+    // --- ZERO-TRANSFER (ПК) ---
+    size_t send_size = size;
+    const void * send_data = data;
+
+    // Если это весовой тензор, мы НЕ отправляем сами данные.
+    // ПК отправит только заголовок (имя, размер, тип тензора).
+    if (tensor->buffer && tensor->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        send_size = 0;
+        send_data = nullptr;
+        
+        // Лог, чтобы ты видел, что передача весов пропускается
+        LOG_INFO("[Zero-Transfer] Skipping weight transfer for tensor: %s (size: %zu)\n", tensor->name, size);
+    }
+    // ---------------------------
+
     // | rpc_msg_set_tensor_req | data (size bytes) |
     auto request = std::make_shared<rpc_msg_set_tensor_req>(rpc_msg_set_tensor_req{ wire, cache_flag, offset });
-    ctx->dispatcher->send(RPC_CMD_SET_TENSOR, request, sizeof(*request), data, size, nullptr, 0);
+    
+    // Отправляем заголовок. Если это веса, send_size = 0, и данные по Wi-Fi не пойдут.
+    ctx->dispatcher->send(RPC_CMD_SET_TENSOR, request, sizeof(*request), send_data, send_size, nullptr, 0);
 }
-
 static void ggml_backend_rpc_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
@@ -2000,6 +2050,54 @@ bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
     LOG_DBG2("[%s] tensor: %s, buffer: %p, data: %p, offset: %" PRIu64 ", size: %s\n",
             __func__, rpc_log_format_tensor(tensor).c_str(), (void*)tensor->buffer, tensor->data, offset,
             rpc_log_format_size(size).c_str());
+
+    // --- НАШ НОВЫЙ КОД: Zero-Transfer (Локальное чтение) ---
+    if (tensor->buffer && tensor->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        // Если size == 0, значит клиент (ПК) не прислал данные, читаем весь тензор целиком
+        size_t real_size = (size == 0) ? ggml_nbytes(tensor) : size;
+        size_t real_offset = (size == 0) ? 0 : offset;
+
+        auto it = local_tensor_offsets.find(tensor->name);
+        if (it != local_tensor_offsets.end()) {
+            FILE* f = fopen(local_model_path.c_str(), "rb");
+            if (f) {
+                fseek(f, it->second + real_offset, SEEK_SET);
+                
+                // Читаем кусками по 16 МБ, чтобы не переполнить оперативную память
+                const size_t chunk_size = 64 * 1024 * 1024;
+                std::vector<uint8_t> chunk_buf(std::min(real_size, chunk_size));
+                size_t total_read = 0;
+                
+                while (total_read < real_size) {
+                    size_t to_read = std::min(real_size - total_read, chunk_size);
+                    size_t read_bytes = fread(chunk_buf.data(), 1, to_read, f);
+                    if (read_bytes == 0) break; // Ошибка чтения
+                    
+                    ggml_backend_tensor_set(tensor, chunk_buf.data(), real_offset + total_read, read_bytes);
+                    total_read += read_bytes;
+                }
+                fclose(f);
+                
+                if (total_read == real_size) {
+                    LOG_INFO("[Zero-Transfer] Тензор %s успешно прочитан с диска! (%zu байт)\n", tensor->name, real_size);
+                    
+                    // Если ПК всё-таки прислал данные по сети (size > 0), вычитываем их в пустоту
+                    if (size > 0) {
+                        std::vector<uint8_t> dummy_buf(std::min(size, chunk_size));
+                        for (size_t done = 0; done < size; ) {
+                            const size_t n = std::min(size - done, chunk_size);
+                            if (!sock->recv_data(dummy_buf.data(), n)) return false;
+                            done += n;
+                        }
+                    }
+                    return true; // Завершаем, данные с диска загружены успешно!
+                } else {
+                    LOG_ERROR("[Zero-Transfer] Ошибка чтения тензора %s с диска (прочитано %zu из %zu)\n", tensor->name, total_read, real_size);
+                }
+            }
+        }
+    }
+    // -----------------------------------------------------
 
     if (cache_dir && cache_flag) {
         // the whole data is needed to compute the hash

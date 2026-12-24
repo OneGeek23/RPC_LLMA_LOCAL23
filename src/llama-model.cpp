@@ -1857,7 +1857,8 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
     prec_policy.load(ml, *this);
 }
 
-bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+    bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
     const auto & tensor_split = params.tensor_split;
@@ -1868,6 +1869,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const bool use_mmap_buffer = true;
 
     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
+
+    // --- НАШ КОД: ПРИНУДИТЕЛЬНО ОТКЛЮЧАЕМ MMAP ---
+    // Запрещаем ПК кэшировать 40 ГБ файла в RAM. Теперь он будет читать 
+    // его потоком, отдавать команды RPC-устройствам и не забивать свою ОЗУ.
+    //ml.use_mmap = false;
+    // ----------------------------------------------
 
     if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO) {
         for (const auto & dev : devices) {
@@ -1880,7 +1887,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    // resolve AUTO on systems without mmap support (e.g. iGPUs): fall back to OFF unless mmap is in use; see #28160, #31943
+    // (Блок LLAMA_LAZY_MODE_AUTO оставляем как есть, он сам сработает, так как use_mmap = false)
     if (ml.lazy.mode == LLAMA_LAZY_MODE_AUTO && !ml.use_mmap) {
         for (const auto & dev : devices) {
             ggml_backend_dev_props props;
@@ -1898,6 +1905,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     LLAMA_LOG_INFO("%s: loading model tensors, this can take a while... (load_mode = %s)\n",
         __func__, load_mode_name);
+
+
+    // Всё, что идет ниже этой строчки (циклы for (const auto & dev : devices) и т.д.), 
+    // оставляйте БЕЗ ИЗМЕНЕНИЙ, как было в оригинале.
 
     // build a list of buffer types for the CPU and GPU devices
     pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
