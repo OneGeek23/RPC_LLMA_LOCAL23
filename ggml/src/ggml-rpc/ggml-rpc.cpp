@@ -1067,7 +1067,10 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
 
     // Если это весовой тензор, мы НЕ отправляем сами данные.
     // ПК отправит только заголовок (имя, размер, тип тензора).
-    if (tensor->buffer && tensor->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+    // cache_*_rot_* is also marked WEIGHTS, but it is not in the GGUF file: send it as usual
+    const char * dot = strrchr(tensor->name, '.');
+    const bool in_gguf = dot != nullptr && strcmp(dot, ".weight") == 0;
+    if (in_gguf && tensor->buffer && tensor->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
         send_size = 0;
         send_data = nullptr;
         
